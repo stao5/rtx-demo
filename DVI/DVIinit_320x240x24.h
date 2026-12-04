@@ -302,8 +302,14 @@ void drawLine(int x0, int y0, int x1, int y1, uint32_t color) {
     if (x0 == x1 && y0 == y1)
       break;
     int e2 = 2 * err;
-    if (e2 >= dy) { err += dy; x0 += sx; }
-    if (e2 <= dx) { err += dx; y0 += sy; }
+    if (e2 >= dy) {
+      err += dy;
+      x0 += sx;
+    }
+    if (e2 <= dx) {
+      err += dx;
+      y0 += sy;
+    }
   }
 }
 
@@ -314,8 +320,14 @@ void drawCircle(int x0, int y0, int r, uint32_t color) {
   drawPixel(x0 + r, y0, color);
   drawPixel(x0 - r, y0, color);
   while (x < y) {
-    if (f >= 0) { y--; ddF_y += 2; f += ddF_y; }
-    x++; ddF_x += 2; f += ddF_x;
+    if (f >= 0) {
+      y--;
+      ddF_y += 2;
+      f += ddF_y;
+    }
+    x++;
+    ddF_x += 2;
+    f += ddF_x;
     drawPixel(x0 + x, y0 + y, color);
     drawPixel(x0 - x, y0 + y, color);
     drawPixel(x0 + x, y0 - y, color);
@@ -332,12 +344,25 @@ uint32_t hsv2rgb(float h, float s, float v) {
   float C = v * s;
   float X = C * (1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f));
   float m = v - C, rp = 0, gp = 0, bp = 0;
-  if (h < 60)       { rp = C; gp = X; }
-  else if (h < 120) { rp = X; gp = C; }
-  else if (h < 180) { gp = C; bp = X; }
-  else if (h < 240) { gp = X; bp = C; }
-  else if (h < 300) { rp = X; bp = C; }
-  else if (h < 360) { rp = C; bp = X; }
+  if (h < 60) {
+    rp = C;
+    gp = X;
+  } else if (h < 120) {
+    rp = X;
+    gp = C;
+  } else if (h < 180) {
+    gp = C;
+    bp = X;
+  } else if (h < 240) {
+    gp = X;
+    bp = C;
+  } else if (h < 300) {
+    rp = X;
+    bp = C;
+  } else if (h < 360) {
+    rp = C;
+    bp = X;
+  }
   return RGB888((uint8_t)((rp + m) * 255), (uint8_t)((gp + m) * 255),
                 (uint8_t)((bp + m) * 255));
 }

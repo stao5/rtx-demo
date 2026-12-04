@@ -57,7 +57,7 @@ typedef struct RGB_t {
 typedef struct Sphere_t {
   Point3 center;
   float radius;
-  float color[3];
+  char color[3];
   int specular;
   float reflectivity;
 } Sphere;
@@ -105,8 +105,8 @@ typedef struct Light_t {
 #define GREEN_POS 1
 #define BLUE_POS 2
 
-#define WHITE ((RGB){{1.0f, 1.0f, 1.0f}})
-#define DARK ((RGB){{0.43f, 0.43f, 0.67f}})
+#define WHITE to_RGB(255, 255, 255)
+#define DARK to_RGB(110, 110, 171)
 
 #define REFLECTION_RECURSION 2 // 3 levels of mirroring
 
@@ -124,13 +124,13 @@ Sphere spheres[NUM_SPHERES] = {
     // Center{x, y, z}, radius, rgb{r, g, b}, specular factor (how shiny),
     // reflectivity (how mirror like)
     // RED
-    {{0.0f, -1.0f, 3.0f}, 1.0f, {1.00f, 0.29f, 0.33f}, 10, 0.2},
+    {{0.0f, -1.0f, 3.0f}, 1.0f, {255, 74, 84}, 10, 0.2},
     // GREEN
-    {{2.0f, 0.0f, 4.0f}, 1.0f, {0.14f, 1.00f, 0.67f}, -1, 0.3},
+    {{2.0f, 0.0f, 4.0f}, 1.0f, {36, 255, 171}, -1, 0.3},
     // PURPLE
-    {{-2.0f, 0.0f, 4.0f}, 1.0f, {0.71f, 0.29f, 1.00f}, 500, 0.4},
+    {{-2.0f, 0.0f, 4.0f}, 1.0f, {181, 74, 255}, 500, 0.4},
     // YELLOW (BELOW ALL THE OTHERS)
-    {{0.0f, -5001.0f, 0.0f}, 5000.0f, {1.00f, 1.00f, 0.00f}, 1000, 0.5}};
+    {{0.0f, -5001.0f, 0.0f}, 5000.0f, {255, 255, 0}, 1000, 0.5}};
 
 // Intensities should not add up to more than 1, so that spots are not
 // overexposed
@@ -167,15 +167,19 @@ uint8_t to_byte(float v) {
     return 0;
   if (v >= 1.0f)
     return 255;
-  return (uint8_t)(v * 255.0f + 0.5f);
+  return (uint8_t)(v * 255.0f + 0.5f); // round to the nearest integer
+}
+
+RGB to_RGB(char red, char green, char blue) {
+  return ((RGB){red / 255.0f, green / 255.0f, blue / 255.0f});
 }
 
 // Turn screen coordinates into viewport point vector relative to origin
 // note, we asssume the viewport is centered in front of the camera, at the
 // prescribed offset distance
 
-// we eventually will want to add rotation support to the viewport
-
+// we eventually will want to add rotation support to the viewport,
+// note camera is centered in viewport
 Point3 canvas_to_viewport(int x, int y) {
 
   float x_cord = (float)(x - CENTER_X) * VPORT_W / FRAME_W;
@@ -352,15 +356,13 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
     float intensity =
         compute_lighting(&start_pt, &norm, &vo, closest_sphere->specular);
 
-    if (intensity > 1.0) {
-      intensity = 1.0;
-    }
+    float local_red_comp = closest_sphere->color[RED_POS] / 255.0f * intensity;
 
-    float local_red_comp = closest_sphere->color[RED_POS] * intensity;
+    float local_green_comp =
+        closest_sphere->color[GREEN_POS] / 255.0f * intensity;
 
-    float local_green_comp = closest_sphere->color[GREEN_POS] * intensity;
-
-    float local_blue_comp = closest_sphere->color[BLUE_POS] * intensity;
+    float local_blue_comp =
+        closest_sphere->color[BLUE_POS] / 255.0f * intensity;
 
     // ======================================
     // Compute mirror effect contribution
@@ -377,8 +379,8 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
         &reflected_ray,
         &start_pt); // trace ray will subtract start_pt upon functional call
 
-    RGB reflected_color = trace_ray(&start_pt, &reflected_pt, 0.0001,
-                                    INFINITY, recursion_depth - 1);
+    RGB reflected_color = trace_ray(&start_pt, &reflected_pt, 0.0001, INFINITY,
+                                    recursion_depth - 1);
 
     float comb_red_comp =
         local_red_comp * (1 - r) + reflected_color.color[0] * r;
@@ -408,17 +410,17 @@ static PT_THREAD(protothread_draw(struct pt *pt)) {
         Point3 vport_coords = canvas_to_viewport(x, y);
         RGB split_color = trace_ray(&camera, &vport_coords, 1, INFINITY,
                                     REFLECTION_RECURSION);
-        uint32_t color = RGB888(to_byte(split_color.color[0]),
-                                to_byte(split_color.color[1]),
-                                to_byte(split_color.color[2]));
+        uint32_t color =
+            RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
+                   to_byte(split_color.color[2]));
         drawPixel(x, y, color);
       }
     }
-    spheres[0].center.z += 0.01;
-    spheres[0].center.y += 0.01;
-    spheres[0].center.x -= 0.02;
-    spheres[2].center.z += 0.05;
-    spheres[2].center.x += 0.01;
+    // spheres[0].center.z += 0.01;
+    // spheres[0].center.y += 0.01;
+    // spheres[0].center.x -= 0.02;
+    // spheres[2].center.z += 0.05;
+    // spheres[2].center.x += 0.01;
   } // END WHILE(1)
   PT_END(pt);
 } // draw thread (Core 0)
@@ -434,9 +436,9 @@ static PT_THREAD(protothread_draw1(struct pt *pt)) {
         Point3 vport_coords = canvas_to_viewport(x, y);
         RGB split_color = trace_ray(&camera, &vport_coords, 1, INFINITY,
                                     REFLECTION_RECURSION);
-        uint32_t color = RGB888(to_byte(split_color.color[0]),
-                                to_byte(split_color.color[1]),
-                                to_byte(split_color.color[2]));
+        uint32_t color =
+            RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
+                   to_byte(split_color.color[2]));
         drawPixel(x, y, color);
       }
     }
