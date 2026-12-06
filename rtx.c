@@ -85,6 +85,7 @@ typedef struct Light_t {
 
 #define DEBUG_GPIO 11
 
+#define PI 3.1415926535f
 #define ORIGIN ((Point3){0.0f, 0.0f, 0.0f})
 #define CAMERA_LOC ORIGIN
 
@@ -138,6 +139,9 @@ Light lights[3] = {{LIGHT_AMBIENT, 0.2f, {0.0f, 0.0f, 0.0f}},
                    {LIGHT_POINT, 0.6f, {2.0f, 1.0f, 0.0f}},
                    {LIGHT_DIRECTIONAL, 0.2f, {1.0f, 4.0f, 4.0f}}};
 
+// Rotation Matrix
+float rot_matrix[3][3]; // recompute once per frame, not per pixel
+
 // -------------------------------------------------------------
 //                          Helper Fcns
 // -------------------------------------------------------------
@@ -174,6 +178,23 @@ RGB to_RGB(char red, char green, char blue) {
   return ((RGB){red / 255.0f, green / 255.0f, blue / 255.0f});
 }
 
+// yaw is x-z plane, pitch is x-y plane (IN RADIANS)
+void set_camera_rotation(float yaw, float pitch) {
+  // cosines
+  float cy = cosf(yaw);
+  float cp = cosf(pitch);
+  // sines
+  float sy = sinf(yaw);
+  float sp = sinf(pitch);
+
+  // Ry(yaw) * Rx(pitch), multiplied out
+  // clang-format off
+  rot_matrix[0][0] = cy;  rot_matrix[0][1] = -sy * sp; rot_matrix[0][2] = sy * cp;
+  rot_matrix[1][0] = 0;   rot_matrix[1][1] = cp;       rot_matrix[1][2] = sp;
+  rot_matrix[2][0] = -sy; rot_matrix[2][1] = -cy * sp; rot_matrix[2][2] = cy * cp;
+  // clang-format on
+}
+
 // Turn screen coordinates into viewport point vector relative to origin
 // note, we asssume the viewport is centered in front of the camera, at the
 // prescribed offset distance
@@ -182,11 +203,16 @@ RGB to_RGB(char red, char green, char blue) {
 // note camera is centered in viewport
 Point3 canvas_to_viewport(int x, int y) {
 
-  float x_cord = (float)(x - CENTER_X) * VPORT_W / FRAME_W;
-  float y_cord = (float)(CENTER_Y - y) * VPORT_H / FRAME_H;
-
-  return (Point3){camera.x + x_cord, camera.y + y_cord,
-                  camera.z + CAMERA_TO_VIEWPORT};
+  float dx = (float)(x - CENTER_X) * VPORT_W / FRAME_W;
+  float dy = (float)(CENTER_Y - y) * VPORT_H / FRAME_H;
+  float dz = CAMERA_TO_VIEWPORT;
+  // D' = R * D, then offset by the camera position
+  return (Point3){camera.x + rot_matrix[0][0] * dx + rot_matrix[0][1] * dy +
+                      rot_matrix[0][2] * dz,
+                  camera.y + rot_matrix[1][0] * dx + rot_matrix[1][1] * dy +
+                      rot_matrix[1][2] * dz,
+                  camera.z + rot_matrix[2][0] * dx + rot_matrix[2][1] * dy +
+                      rot_matrix[2][2] * dz};
 }
 
 // reflect an incoming ray helper about the normal
@@ -403,8 +429,8 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
 static PT_THREAD(protothread_draw(struct pt *pt)) {
   // Mark beginning of thread
   PT_BEGIN(pt);
-
   while (1) {
+    set_camera_rotation(PI / 32, -PI / 32); // default angle
     for (int y = 0; y < FRAME_H / 2; y++) {
       for (int x = 0; x < FRAME_W; x++) {
         Point3 vport_coords = canvas_to_viewport(x, y);
@@ -416,11 +442,6 @@ static PT_THREAD(protothread_draw(struct pt *pt)) {
         drawPixel(x, y, color);
       }
     }
-    // spheres[0].center.z += 0.01;
-    // spheres[0].center.y += 0.01;
-    // spheres[0].center.x -= 0.02;
-    // spheres[2].center.z += 0.05;
-    // spheres[2].center.x += 0.01;
   } // END WHILE(1)
   PT_END(pt);
 } // draw thread (Core 0)
