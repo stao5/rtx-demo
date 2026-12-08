@@ -131,7 +131,7 @@ typedef struct Light_t {
 
 // Destination port and IP address
 #define UDP_PORT 1234
-#define BEACON_TARGET "172.20.10.2"
+#define BEACON_TARGET "255.255.255.255"
 
 // Maximum length of our message
 #define BEACON_MSG_LEN_MAX 127
@@ -194,13 +194,20 @@ static void udpecho_raw_recv(void *arg, struct udp_pcb *upcb, struct pbuf *p,
   // Check that there's something in the pbuf
   if (p != NULL) {
     // Copy the contents of the payload
-    memcpy(received_data, p->payload, BEACON_MSG_LEN_MAX);
-    // Semaphore-signal a thread
+    uint16_t len = p->tot_len;
+
+    // truncate to max copy length
+    if (len > BEACON_MSG_LEN_MAX - 1)
+      len = BEACON_MSG_LEN_MAX - 1;
+
+    // copy only our accepted max length
+    pbuf_copy_partial(p, received_data, len, 0);
+    received_data[len] = '\0'; // so printf("%s") stops here
+
+    // signal ready message
     PT_SEM_SDK_SIGNAL(pt, &new_message);
-    // Reset the payload buffer
-    memset(p->payload, 0, BEACON_MSG_LEN_MAX + 1);
-    // Free the PBUF
-    pbuf_free(p);
+
+    pbuf_free(p); // drop the memset of the payload entirely
   } else
     printf("NULL pt in callback");
 }
@@ -208,27 +215,32 @@ static void udpecho_raw_recv(void *arg, struct udp_pcb *upcb, struct pbuf *p,
 // ===================================
 // Define the recv callback
 void udpecho_raw_init(void) {
+  err_t err = ERR_MEM;
+
+  // lwIP calls only between begin/end, so WiFi background work can't run
+  // in the middle of them
+  cyw43_arch_lwip_begin();
 
   // Initialize the RX protocol control block
   udp_rx_pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
 
-  // Make certain that the pcb has initialized, else print a message
+  // Make certain that the pcb has initialized
   if (udp_rx_pcb != NULL) {
-    // Err_t object for error codes
-    err_t err;
     // Bind this PCB to our assigned IP, and our chosen port. Received messages
     // to this port will be directed to our bound protocol control block.
     err = udp_bind(udp_rx_pcb, netif_ip_addr4(netif_default), UDP_PORT);
-    // Check that the bind was successful, else print a message
-    if (err == ERR_OK) {
-      // Setup the receive callback function
+    // If the bind worked, set up the receive callback function
+    if (err == ERR_OK)
       udp_recv(udp_rx_pcb, udpecho_raw_recv, NULL);
-    } else {
-      printf("bind error");
-    }
-  } else {
-    printf("udp_rx_pcb error");
   }
+
+  cyw43_arch_lwip_end();
+
+  // Report problems after releasing the lock
+  if (udp_rx_pcb == NULL)
+    printf("udp_rx_pcb error\n");
+  else if (err != ERR_OK)
+    printf("bind error\n");
 }
 
 // -------------------------------------------------------------
@@ -562,7 +574,9 @@ static PT_THREAD(protothread_send(struct pt *pt)) {
   // Make a static local UDP protocol control block
   static struct udp_pcb *pcb;
   // Initialize that protocol control block
+  cyw43_arch_lwip_begin();
   pcb = udp_new();
+  cyw43_arch_lwip_end();
 
   // Create a static local IP_ADDR_T object
   static ip_addr_t addr;
@@ -577,30 +591,40 @@ static PT_THREAD(protothread_send(struct pt *pt)) {
     // Perform a non-blocking serial read for a string
     serial_read;
 
+    // ---- lwIP work only between begin/end ----
+    err_t er = ERR_MEM;
+    cyw43_arch_lwip_begin();
+
     // Allocate a PBUF
     struct pbuf *p =
         pbuf_alloc(PBUF_TRANSPORT, BEACON_MSG_LEN_MAX + 1, PBUF_RAM);
+    if (p != NULL) {
+      // Pointer to the payload of the pbuf
+      char *req = (char *)p->payload;
 
-    // Pointer to the payload of the pbuf
-    char *req = (char *)p->payload;
+      // Clear the pbuf payload
+      memset(req, 0, BEACON_MSG_LEN_MAX + 1);
 
-    // Clear the pbuf payload
-    memset(req, 0, BEACON_MSG_LEN_MAX + 1);
+      // Fill the pbuf payload
+      snprintf(req, BEACON_MSG_LEN_MAX, "%s: %s \n",
+               ip4addr_ntoa(netif_ip_addr4(netif_default)),
+               pt_serial_in_buffer);
 
-    // Fill the pbuf payload
-    snprintf(req, BEACON_MSG_LEN_MAX, "%s: %s \n",
-             ip4addr_ntoa(netif_ip_addr4(netif_default)), pt_serial_in_buffer);
+      // Send the UDP packet
+      er = udp_sendto(pcb, p, &addr, UDP_PORT);
 
-    // Send the UDP packet
-    err_t er = udp_sendto(pcb, p, &addr, UDP_PORT);
-
-    // Free the PBUF
-    pbuf_free(p);
-
-    // Check for errors
-    if (er != ERR_OK) {
-      printf("Failed to send UDP packet! error=%d", er);
+      // Free the PBUF
+      pbuf_free(p);
     }
+
+    cyw43_arch_lwip_end();
+    // ---- lock released ----
+
+    // Report problems after releasing the lock
+    if (p == NULL)
+      printf("out of lwIP memory, skipping this send\n");
+    else if (er != ERR_OK)
+      printf("Failed to send UDP packet! error=%d\n", er);
   }
   // End thread
   PT_END(pt);
@@ -667,7 +691,7 @@ int main() {
   stdio_init_all();
 
   // Connect to WiFi
-  if (connectWifi(country, WIFI_SSID, WIFI_PASSWORD, auth)) {
+  if (connectWifi(WIFI_SSID, WIFI_PASSWORD, auth)) {
     printf("Failed connection.\n");
   }
 
@@ -688,11 +712,13 @@ int main() {
   // Initialize semaphore
   sem_init(&new_message, 0, 1);
 
-  // UDP receive ISR init
+  // UDP receive ISR init (locks lwIP internally)
   udpecho_raw_init();
 
   // add threads
   pt_add_thread(protothread_draw);
+  pt_add_thread(protothread_send);
+  pt_add_thread(protothread_receive);
 
   // start scheduler
   pt_schedule_start;
