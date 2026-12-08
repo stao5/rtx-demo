@@ -421,6 +421,21 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
   }
 }
 
+// draws the rows of the scene given by a stride
+void drawRows(uint32_t start, uint32_t end, uint32_t stride) {
+  for (int y = start; y < end; y += stride) {
+    for (int x = 0; x < FRAME_W; x++) {
+      Point3 vport_coords = canvas_to_viewport(x, y);
+      RGB split_color =
+          trace_ray(&camera, &vport_coords, 1, INFINITY, REFLECTION_RECURSION);
+      uint32_t color =
+          RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
+                 to_byte(split_color.color[2]));
+      drawPixel(x, y, color);
+    }
+  }
+}
+
 // -------------------------------------------------------------
 //                          Protothreads
 // -------------------------------------------------------------
@@ -429,20 +444,16 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
 static PT_THREAD(protothread_draw(struct pt *pt)) {
   // Mark beginning of thread
   PT_BEGIN(pt);
-  while (1) {
-    set_camera_rotation(PI / 32, -PI / 32); // default angle
-    for (int y = 0; y < FRAME_H / 2; y++) {
-      for (int x = 0; x < FRAME_W; x++) {
-        Point3 vport_coords = canvas_to_viewport(x, y);
-        RGB split_color = trace_ray(&camera, &vport_coords, 1, INFINITY,
-                                    REFLECTION_RECURSION);
-        uint32_t color =
-            RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
-                   to_byte(split_color.color[2]));
-        drawPixel(x, y, color);
-      }
-    }
-  } // END WHILE(1)
+  // while (1) {
+
+  uint32_t core0_start_time_ms = time_us_32();
+  drawRows(0, FRAME_H, 2); // core 0: rows 0, 2, 4, ... 238
+  uint32_t core0_fin_time_ms = time_us_32();
+
+  printf("Start (0): %d\n", core0_start_time_ms);
+  printf("End (0): %d\n", core0_fin_time_ms);
+
+  //} // END WHILE(1)
   PT_END(pt);
 } // draw thread (Core 0)
 
@@ -451,19 +462,16 @@ static PT_THREAD(protothread_draw1(struct pt *pt)) {
   // Mark beginning of thread
   PT_BEGIN(pt);
 
-  while (1) {
-    for (int y = FRAME_H / 2; y < FRAME_H; y++) {
-      for (int x = 0; x < FRAME_W; x++) {
-        Point3 vport_coords = canvas_to_viewport(x, y);
-        RGB split_color = trace_ray(&camera, &vport_coords, 1, INFINITY,
-                                    REFLECTION_RECURSION);
-        uint32_t color =
-            RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
-                   to_byte(split_color.color[2]));
-        drawPixel(x, y, color);
-      }
-    }
-  } // END WHILE(1)
+  // while (1) {
+
+  uint32_t core1_start_time_ms = time_us_32();
+  drawRows(1, FRAME_H, 2); // core 1: rows 1, 3, 5, ... 239
+  uint32_t core1_fin_time_ms = time_us_32();
+
+  printf("Start (1): %d\n", core1_start_time_ms);
+  printf("End (1): %d\n", core1_fin_time_ms);
+
+  //} // END WHILE(1)
   PT_END(pt);
 } // draw thread (Core 1)
 
@@ -499,6 +507,9 @@ int main() {
   // Initialize debug GPIO pin
   gpio_set_dir(DEBUG_GPIO, GPIO_IN);
   gpio_pull_up(DEBUG_GPIO);
+
+  // set default camera position across both cores
+  set_camera_rotation(PI / 32, -PI / 32); // default angle
 
   // Initialize second core
   multicore_reset_core1();
