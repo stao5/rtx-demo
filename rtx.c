@@ -17,15 +17,23 @@
 // (bruce.land@cornell.edu)
 #include "DVI/DVIinit_320x240x24.h"
 
+// Our header for making WiFi connection
+#include "WiFi/connect.h"
+
 // Include hardware libraries
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/pio.h"
+#include "hardware/sync.h"
 #include "hardware/vreg.h"
 
 // Include Pico libraries
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
+
+// LWIP libraries
+#include "lwip/pbuf.h"
+#include "lwip/udp.h"
 
 // Include standard libraries
 #include <math.h>
@@ -85,6 +93,10 @@ typedef struct Light_t {
 
 #define DEBUG_GPIO 11
 
+// ===========
+// RTX MACROS
+// ===========
+
 #define PI 3.1415926535f
 #define ORIGIN ((Point3){0.0f, 0.0f, 0.0f})
 #define CAMERA_LOC ORIGIN
@@ -113,11 +125,39 @@ typedef struct Light_t {
 
 #define SURFACE_BIAS 0.01f // offset for shadow/reflection ray origins
 
+// =============
+// WIFI Macros
+// =============
+
+// Destination port and IP address
+#define UDP_PORT 1234
+#define BEACON_TARGET "172.20.10.2"
+
+// Maximum length of our message
+#define BEACON_MSG_LEN_MAX 127
+
 // -------------------------------------------------------------
 //                           Globals
 // -------------------------------------------------------------
 
-// NOTE, we're using 888 RGB, colors are 0.0-1.0 per channel
+// ===================
+// WiFi GLOBALS
+// ===================
+
+// Protocol control block for UDP receive connection
+static struct udp_pcb *udp_rx_pcb;
+
+// Buffer in which to copy received messages
+char received_data[BEACON_MSG_LEN_MAX];
+
+// Semaphore for signaling a new received message
+semaphore_t new_message;
+
+// ===================
+// RAY TRACING GLOBALS
+// ===================
+
+// NOTE, we're using 888 RGB, colors are 0-255 per channel
 
 Point3 camera = CAMERA_LOC;
 Sphere spheres[NUM_SPHERES] = {
@@ -141,6 +181,55 @@ Light lights[3] = {{LIGHT_AMBIENT, 0.2f, {0.0f, 0.0f, 0.0f}},
 
 // Rotation Matrix
 float rot_matrix[3][3]; // recompute once per frame, not per pixel
+
+// -------------------------------------------------------------
+//                       ISRs and Callbacks
+// -------------------------------------------------------------
+
+// WiFi Callback if we receive a message
+static void udpecho_raw_recv(void *arg, struct udp_pcb *upcb, struct pbuf *p,
+                             const ip_addr_t *addr, u16_t port) {
+  LWIP_UNUSED_ARG(arg);
+
+  // Check that there's something in the pbuf
+  if (p != NULL) {
+    // Copy the contents of the payload
+    memcpy(received_data, p->payload, BEACON_MSG_LEN_MAX);
+    // Semaphore-signal a thread
+    PT_SEM_SDK_SIGNAL(pt, &new_message);
+    // Reset the payload buffer
+    memset(p->payload, 0, BEACON_MSG_LEN_MAX + 1);
+    // Free the PBUF
+    pbuf_free(p);
+  } else
+    printf("NULL pt in callback");
+}
+
+// ===================================
+// Define the recv callback
+void udpecho_raw_init(void) {
+
+  // Initialize the RX protocol control block
+  udp_rx_pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
+
+  // Make certain that the pcb has initialized, else print a message
+  if (udp_rx_pcb != NULL) {
+    // Err_t object for error codes
+    err_t err;
+    // Bind this PCB to our assigned IP, and our chosen port. Received messages
+    // to this port will be directed to our bound protocol control block.
+    err = udp_bind(udp_rx_pcb, netif_ip_addr4(netif_default), UDP_PORT);
+    // Check that the bind was successful, else print a message
+    if (err == ERR_OK) {
+      // Setup the receive callback function
+      udp_recv(udp_rx_pcb, udpecho_raw_recv, NULL);
+    } else {
+      printf("bind error");
+    }
+  } else {
+    printf("udp_rx_pcb error");
+  }
+}
 
 // -------------------------------------------------------------
 //                          Helper Fcns
@@ -421,18 +510,28 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
   }
 }
 
+// Wraps the ray tracing of a singular pixel
+void tracePixel(int x, int y) {
+  Point3 vport_coords = canvas_to_viewport(x, y);
+  RGB split_color =
+      trace_ray(&camera, &vport_coords, 1, INFINITY, REFLECTION_RECURSION);
+  uint32_t color =
+      RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
+             to_byte(split_color.color[2]));
+  drawPixel(x, y, color);
+}
+
+// wrap the ray tracing of a row
+void drawRow(uint32_t row) {
+  for (int x = 0; x < FRAME_W; x++) {
+    tracePixel(x, row);
+  }
+}
+
 // draws the rows of the scene given by a stride
-void drawRows(uint32_t start, uint32_t end, uint32_t stride) {
+void drawAllRows(uint32_t start, uint32_t end, uint32_t stride) {
   for (int y = start; y < end; y += stride) {
-    for (int x = 0; x < FRAME_W; x++) {
-      Point3 vport_coords = canvas_to_viewport(x, y);
-      RGB split_color =
-          trace_ray(&camera, &vport_coords, 1, INFINITY, REFLECTION_RECURSION);
-      uint32_t color =
-          RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
-                 to_byte(split_color.color[2]));
-      drawPixel(x, y, color);
-    }
+    drawRow(y);
   }
 }
 
@@ -440,37 +539,102 @@ void drawRows(uint32_t start, uint32_t end, uint32_t stride) {
 //                          Protothreads
 // -------------------------------------------------------------
 
-// draw on core 0 (top half of screen)
+static PT_THREAD(protothread_receive(struct pt *pt)) {
+  // Begin thread
+  PT_BEGIN(pt);
+
+  while (1) {
+    // Wait on a semaphore
+    PT_SEM_SDK_WAIT(pt, &new_message);
+
+    // Print received message
+    printf("%s\n", received_data);
+  }
+
+  // End thread
+  PT_END(pt);
+}
+
+static PT_THREAD(protothread_send(struct pt *pt)) {
+  // Begin thread
+  PT_BEGIN(pt);
+
+  // Make a static local UDP protocol control block
+  static struct udp_pcb *pcb;
+  // Initialize that protocol control block
+  pcb = udp_new();
+
+  // Create a static local IP_ADDR_T object
+  static ip_addr_t addr;
+  // Set the value of this IP address object to our destination IP address
+  ipaddr_aton(BEACON_TARGET, &addr);
+
+  while (1) {
+    // Prompt the user
+    sprintf(pt_serial_out_buffer, "> ");
+    serial_write;
+
+    // Perform a non-blocking serial read for a string
+    serial_read;
+
+    // Allocate a PBUF
+    struct pbuf *p =
+        pbuf_alloc(PBUF_TRANSPORT, BEACON_MSG_LEN_MAX + 1, PBUF_RAM);
+
+    // Pointer to the payload of the pbuf
+    char *req = (char *)p->payload;
+
+    // Clear the pbuf payload
+    memset(req, 0, BEACON_MSG_LEN_MAX + 1);
+
+    // Fill the pbuf payload
+    snprintf(req, BEACON_MSG_LEN_MAX, "%s: %s \n",
+             ip4addr_ntoa(netif_ip_addr4(netif_default)), pt_serial_in_buffer);
+
+    // Send the UDP packet
+    err_t er = udp_sendto(pcb, p, &addr, UDP_PORT);
+
+    // Free the PBUF
+    pbuf_free(p);
+
+    // Check for errors
+    if (er != ERR_OK) {
+      printf("Failed to send UDP packet! error=%d", er);
+    }
+  }
+  // End thread
+  PT_END(pt);
+}
+
+// draw on core 0
 static PT_THREAD(protothread_draw(struct pt *pt)) {
   // Mark beginning of thread
   PT_BEGIN(pt);
-  // while (1) {
 
-  // uint32_t core0_start_time_ms = time_us_32();
-  drawRows(0, FRAME_H, 2); // core 0: rows 0, 2, 4, ... 238
-  // uint32_t core0_fin_time_ms = time_us_32();
+  static int x = 0;
+  static int y = 0;
 
-  // printf("Start (0): %d\n", core0_start_time_ms);
-  // printf("End (0): %d\n", core0_fin_time_ms);
+  while (1) {
 
-  //} // END WHILE(1)
+    // perform interleaved row ray tracing (approx every 2.6 ms)
+    drawRow(y);
+
+    y += 2;
+    if (y >= FRAME_H)
+      y = 0;
+
+    PT_YIELD(pt);
+  } // END WHILE(1)
   PT_END(pt);
 } // draw thread (Core 0)
 
-// draw on core 1 (bottom half of screen)
+// draw on core 1
 static PT_THREAD(protothread_draw1(struct pt *pt)) {
   // Mark beginning of thread
   PT_BEGIN(pt);
 
   // while (1) {
-
-  // uint32_t core1_start_time_ms = time_us_32();
-  drawRows(1, FRAME_H, 2); // core 1: rows 1, 3, 5, ... 239
-  // uint32_t core1_fin_time_ms = time_us_32();
-
-  // printf("Start (1): %d\n", core1_start_time_ms);
-  // printf("End (1): %d\n", core1_fin_time_ms);
-
+  drawAllRows(1, FRAME_H, 2); // core 1: rows 1, 3, 5, ... 239
   //} // END WHILE(1)
   PT_END(pt);
 } // draw thread (Core 1)
@@ -490,6 +654,7 @@ int main() {
   vreg_disable_voltage_limit();
   vreg_set_voltage(VREG_VOLTAGE_1_30);
 
+  // set at 300 MHz
   set_sys_clock_khz(300000, false);
 
   // stablize clock
@@ -500,6 +665,11 @@ int main() {
 
   // Initialize stdio
   stdio_init_all();
+
+  // Connect to WiFi
+  if (connectWifi(country, WIFI_SSID, WIFI_PASSWORD, auth)) {
+    printf("Failed connection.\n");
+  }
 
   // Initialize DVI
   DVIinit();
@@ -514,6 +684,12 @@ int main() {
   // Initialize second core
   multicore_reset_core1();
   multicore_launch_core1(&core1_main);
+
+  // Initialize semaphore
+  sem_init(&new_message, 0, 1);
+
+  // UDP receive ISR init
+  udpecho_raw_init();
 
   // add threads
   pt_add_thread(protothread_draw);
