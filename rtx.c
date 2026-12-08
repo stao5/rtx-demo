@@ -446,12 +446,12 @@ static PT_THREAD(protothread_draw(struct pt *pt)) {
   PT_BEGIN(pt);
   // while (1) {
 
-  uint32_t core0_start_time_ms = time_us_32();
+  // uint32_t core0_start_time_ms = time_us_32();
   drawRows(0, FRAME_H, 2); // core 0: rows 0, 2, 4, ... 238
-  uint32_t core0_fin_time_ms = time_us_32();
+  // uint32_t core0_fin_time_ms = time_us_32();
 
-  printf("Start (0): %d\n", core0_start_time_ms);
-  printf("End (0): %d\n", core0_fin_time_ms);
+  // printf("Start (0): %d\n", core0_start_time_ms);
+  // printf("End (0): %d\n", core0_fin_time_ms);
 
   //} // END WHILE(1)
   PT_END(pt);
@@ -464,12 +464,12 @@ static PT_THREAD(protothread_draw1(struct pt *pt)) {
 
   // while (1) {
 
-  uint32_t core1_start_time_ms = time_us_32();
+  // uint32_t core1_start_time_ms = time_us_32();
   drawRows(1, FRAME_H, 2); // core 1: rows 1, 3, 5, ... 239
-  uint32_t core1_fin_time_ms = time_us_32();
+  // uint32_t core1_fin_time_ms = time_us_32();
 
-  printf("Start (1): %d\n", core1_start_time_ms);
-  printf("End (1): %d\n", core1_fin_time_ms);
+  // printf("Start (1): %d\n", core1_start_time_ms);
+  // printf("End (1): %d\n", core1_fin_time_ms);
 
   //} // END WHILE(1)
   PT_END(pt);
