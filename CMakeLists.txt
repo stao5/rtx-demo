@@ -36,7 +36,7 @@ target_include_directories(rtx PRIVATE ${CMAKE_CURRENT_LIST_DIR}/DVI)
 # WiFi chip SPI clock = sys_clk / (div * 2); div 3 keeps it at 50 MHz with a 300 MHz CPU
 target_compile_definitions(rtx PRIVATE CYW43_PIO_CLOCK_DIV_INT=3)
 
-# must match with executable name
+# must match with executable naime
 target_link_libraries(  rtx
                         PRIVATE
                         pico_stdlib

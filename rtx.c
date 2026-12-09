@@ -30,6 +30,7 @@
 // Include Pico libraries
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
+#include "pico/util/queue.h"
 
 // LWIP libraries
 #include "lwip/pbuf.h"
@@ -129,6 +130,12 @@ typedef struct Light_t {
 // WIFI Macros
 // =============
 
+// Startup ack macros
+#define TIME_5S_US 5000000
+#define TIME_500MS_US 500000
+#define MAX_WORKERS 4
+#define BURST_SIZE 3
+
 // Destination port and IP address
 #define UDP_PORT 1234
 #define BEACON_TARGET "172.20.10.1"
@@ -152,6 +159,26 @@ char received_data[BEACON_MSG_LEN_MAX];
 
 // Semaphore for signaling a new received message
 semaphore_t new_message;
+
+// for automatic startup discovery (have we found the host pico?)
+bool found_host;
+ip_addr_t host_ip_addr;
+u16_t host_ip_port;
+
+// received udp message type
+typedef struct {
+  ip_addr_t from; // sender's IP address
+  u16_t port;     // sender's port
+  uint16_t len;
+  char data[BEACON_MSG_LEN_MAX];
+  // later: packet type (startup vs. general), ...
+} udp_msg_t;
+
+queue_t rx_queue; // in main: queue_init(&rx_queue, sizeof(udp_msg_t), 8);
+
+ip_addr_t seen_ip_addrs[MAX_WORKERS];
+bool active_workers[MAX_WORKERS];
+char tot_workers = 0;
 
 // ===================
 // RAY TRACING GLOBALS
@@ -185,8 +212,9 @@ float rot_matrix[3][3]; // recompute once per frame, not per pixel
 // -------------------------------------------------------------
 //                       ISRs and Callbacks
 // -------------------------------------------------------------
-
 // WiFi Callback if we receive a message
+// eventually need to modify between startup packets and general packets
+
 static void udpecho_raw_recv(void *arg, struct udp_pcb *upcb, struct pbuf *p,
                              const ip_addr_t *addr, u16_t port) {
   LWIP_UNUSED_ARG(arg);
@@ -201,18 +229,25 @@ static void udpecho_raw_recv(void *arg, struct udp_pcb *upcb, struct pbuf *p,
       len = BEACON_MSG_LEN_MAX - 1;
 
     // copy only our accepted max length
-    pbuf_copy_partial(p, received_data, len, 0);
-    received_data[len] = '\0'; // so printf("%s") stops here
 
-    // signal ready message
-    PT_SEM_SDK_SIGNAL(pt, &new_message);
+    udp_msg_t msg;
+
+    msg.len = len;
+
+    pbuf_copy_partial(p, msg.data, len, 0);
+    msg.data[len] = '\0'; // so printf("%s") stops here
+
+    msg.from = *addr;
+    msg.port = port;
+
+    // enqueue received message
+    queue_try_add(&rx_queue, &msg);
 
     pbuf_free(p); // drop the memset of the payload entirely
   } else
     printf("NULL pt in callback");
 }
 
-// ===================================
 // Define the recv callback
 void udpecho_raw_init(void) {
   err_t err = ERR_MEM;
@@ -246,6 +281,70 @@ void udpecho_raw_init(void) {
 // -------------------------------------------------------------
 //                          Helper Fcns
 // -------------------------------------------------------------
+
+// ===================
+// WiFi Helpers
+// ===================
+
+void send_udp_message(const ip_addr_t *ip_addr, u16_t port, const void *data,
+                      u16_t len) {
+  // ---- lwIP work only between begin/end ----
+  err_t er = ERR_MEM;
+  cyw43_arch_lwip_begin();
+
+  // Allocate a PBUF
+  struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
+  if (p != NULL) {
+    // Pointer to the payload of the pbuf
+    char *req = (char *)p->payload;
+
+    // Fill the pbuf
+    memcpy(req, data, len);
+
+    // Send the UDP packet
+    er = udp_sendto(udp_rx_pcb, p, ip_addr, port);
+
+    // Free the PBUF
+    pbuf_free(p);
+  }
+
+  cyw43_arch_lwip_end();
+  // ---- lock released ----
+
+  // Report problems after releasing the lock
+  if (p == NULL)
+    printf("out of lwIP memory, skipping this send\n");
+  else if (er != ERR_OK)
+    printf("Failed to send UDP packet! error=%d\n", er);
+}
+
+void acknowledge_host() {
+  udp_msg_t msg;
+  while (!found_host) {
+    if (queue_try_remove(&rx_queue, &msg)) {
+
+      // Received READY broadcast from host
+      if (!found_host && strcmp(msg.data, "READY") == 0) {
+        found_host = true;
+        host_ip_addr = msg.from;
+        host_ip_port = msg.port;
+        send_udp_message(&host_ip_addr, host_ip_port, "ACK", 3);
+      }
+    } else {
+      sleep_ms(1); // nothing yet, so don't spin flat out
+    }
+  }
+
+  // Broadcast ACK burst once we've found host
+  for (int i = 0; i < BURST_SIZE; i++) {
+    send_udp_message(&host_ip_addr, host_ip_port, "ACK", 3);
+    sleep_ms(200); // send out burst with 200 ms in between
+  }
+}
+
+// ===================
+// RTX Helpers
+// ===================
 
 // v1 . v2
 float dot(Point3 *x1, Point3 *x2) {
@@ -557,10 +656,11 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
 
   while (1) {
     // Wait on a semaphore
-    PT_SEM_SDK_WAIT(pt, &new_message);
+    udp_msg_t msg;
+    PT_YIELD_UNTIL(pt, queue_try_remove(&rx_queue, &msg));
 
     // Print received message
-    printf("%s\n", received_data);
+    printf("From %s:%u -- %s\n", ipaddr_ntoa(&msg.from), msg.port, msg.data);
   }
 
   // End thread
@@ -709,16 +809,26 @@ int main() {
   multicore_reset_core1();
   multicore_launch_core1(&core1_main);
 
-  // Initialize semaphore
+  // Initialize semaphore and RX queue
   sem_init(&new_message, 0, 1);
+  queue_init(&rx_queue, sizeof(udp_msg_t),
+             16); // for processing startup messages
 
   // UDP receive ISR init (locks lwIP internally)
   udpecho_raw_init();
 
+  // automatically discover workers
+  acknowledge_host();
+
+  // acknowledge host
+  printf("=========WORKER========\n");
+  printf("Found host at %s:%u\n", ipaddr_ntoa(&host_ip_addr), host_ip_port);
+  printf("=======================\n");
+
   // add threads
   pt_add_thread(protothread_draw);
-  pt_add_thread(protothread_send);
-  pt_add_thread(protothread_receive);
+  // pt_add_thread(protothread_send);
+  // pt_add_thread(protothread_receive);
 
   // start scheduler
   pt_schedule_start;
