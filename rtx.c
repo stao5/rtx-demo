@@ -186,6 +186,7 @@ typedef struct {
 // Packet format
 typedef struct __attribute__((packed)) {
   uint8_t type;
+  uint8_t frame_id;
   uint8_t start;
   uint8_t stride;
   float x, y, z;
@@ -193,6 +194,7 @@ typedef struct __attribute__((packed)) {
 } frame_msg_t;
 
 typedef struct {
+  uint32_t frame_id;
   uint32_t row;
   uint32_t pixels[FRAME_W];
 } row_packet_t;
@@ -237,6 +239,8 @@ float rot_matrix[3][3]; // recompute once per frame, not per pixel
 
 // Rendering job assignment
 bool new_packet = false;
+
+uint8_t render_frame_id = 0;
 int render_start = 0;
 int render_stride = 1;
 
@@ -714,6 +718,7 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
           packet.start < packet.stride) {
 
         // Update global row assignments
+        render_frame_id = packet.frame_id;
         render_start = packet.start;
         render_stride = packet.stride;
 
@@ -864,6 +869,7 @@ static PT_THREAD(protothread_draw(struct pt *pt)) {
     for (y = render_start; y < FRAME_H; y += render_stride) {
 
       // Set row number in shared packet
+      row_packet.frame_id = render_frame_id;
       row_packet.row = y;
 
       // Signal core 1 to begin rendering
