@@ -131,7 +131,7 @@ typedef struct Light_t {
 
 // Destination port and IP address
 #define UDP_PORT 1234
-#define BEACON_TARGET "255.255.255.255"
+#define BEACON_TARGET "172.20.10.1"
 
 // Maximum length of our message
 #define BEACON_MSG_LEN_MAX 127
