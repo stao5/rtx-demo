@@ -738,7 +738,7 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
         // Update global camera orientation
         set_camera_rotation(packet.yaw,
                             packet.pitch);
-                            
+
         lights[0].intensity = packet.ambient_light;
 
         // Set flag high so that rendering can begin
@@ -921,11 +921,11 @@ static PT_THREAD(protothread_draw1(struct pt *pt)) {
 
     PT_SEM_SDK_WAIT(pt, &core1_start);
 
-    printf("Core 1 started\n");
+   // printf("Core 1 started\n");
 
     drawRowsMultiCore(row_packet.row, 1);
 
-    printf("Core 1 finished\n");
+   // printf("Core 1 finished\n");
 
     PT_SEM_SDK_SIGNAL(pt, &core1_done);
   }
