@@ -810,7 +810,6 @@ int main() {
   multicore_launch_core1(&core1_main);
 
   // Initialize semaphore and RX queue
-  sem_init(&new_message, 0, 1);
   queue_init(&rx_queue, sizeof(udp_msg_t),
              16); // for processing startup messages
 
