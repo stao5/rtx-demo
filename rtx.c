@@ -1,5 +1,5 @@
 /**
- * Sean Tao (sjt222@cornell.edu)
+ * Sean Tao (sjt222@cornell.edu), Michael Grillo (mjg397@cornell.edu), Sam Hunter (sah392@cornell.edu)
  *
  * This demonstrates ray tracing, by demonstrating rendering of 3 spheres
  * with camera centered at origin
@@ -17,15 +17,24 @@
 // (bruce.land@cornell.edu)
 #include "DVI/DVIinit_320x240x24.h"
 
+// Our header for making WiFi connection
+#include "WiFi/connect.h"
+
 // Include hardware libraries
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/pio.h"
+#include "hardware/sync.h"
 #include "hardware/vreg.h"
 
 // Include Pico libraries
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
+#include "pico/util/queue.h"
+
+// LWIP libraries
+#include "lwip/pbuf.h"
+#include "lwip/udp.h"
 
 // Include standard libraries
 #include <math.h>
@@ -34,6 +43,8 @@
 
 // Include protothreads
 #include "pt_cornell_rp2040_v1_4.h"
+
+#include "pico/sem.h"
 
 // -------------------------------------------------------------
 //                    Macros and Custom Types
@@ -85,6 +96,10 @@ typedef struct Light_t {
 
 #define DEBUG_GPIO 11
 
+// ===========
+// RTX MACROS
+// ===========
+
 #define PI 3.1415926535f
 #define ORIGIN ((Point3){0.0f, 0.0f, 0.0f})
 #define CAMERA_LOC ORIGIN
@@ -113,11 +128,92 @@ typedef struct Light_t {
 
 #define SURFACE_BIAS 0.01f // offset for shadow/reflection ray origins
 
+// =============
+// WIFI Macros
+// =============
+
+// Startup ack macros
+#define TIME_5S_US 5000000
+#define TIME_500MS_US 500000
+#define MAX_WORKERS 4
+#define BURST_SIZE 3
+
+// Destination port and IP address
+#define UDP_PORT 1234
+#define BEACON_TARGET "172.20.10.1"
+
+// Maximum length of our message
+#define BEACON_MSG_LEN_MAX 127
+
 // -------------------------------------------------------------
 //                           Globals
 // -------------------------------------------------------------
 
-// NOTE, we're using 888 RGB, colors are 0.0-1.0 per channel
+// ===================
+// WiFi GLOBALS
+// ===================
+
+// Protocol control block for UDP receive connection
+static struct udp_pcb *udp_rx_pcb;
+
+// Buffer in which to copy received messages
+char received_data[BEACON_MSG_LEN_MAX];
+
+// Semaphore for signaling a new received message
+semaphore_t new_message;
+
+// for automatic startup discovery (have we found the host pico?)
+bool found_host;
+ip_addr_t host_ip_addr;
+u16_t host_ip_port;
+
+// received udp message type
+typedef struct {
+  ip_addr_t from; // sender's IP address
+  u16_t port;     // sender's port
+  uint16_t len;
+  char data[BEACON_MSG_LEN_MAX];
+  // later: packet type (startup vs. general), ...
+} udp_msg_t;
+
+// System state struct
+typedef struct {
+    Point3 camera_loc;
+    float yaw;
+    float pitch;
+} syst_state_t;
+
+// Packet format
+typedef struct __attribute__((packed)) {
+  uint8_t frame_id;
+  uint8_t type;
+  uint8_t start;
+  uint8_t stride;
+  float x, y, z;
+  float yaw, pitch;
+  float ambient_light;
+} frame_msg_t;
+
+typedef struct __attribute__((packed)) {
+  uint8_t frame_id;
+  uint8_t row;
+  uint32_t pixels[FRAME_W];
+} row_packet_t;
+
+row_packet_t row_packet[2];
+
+queue_t rx_queue; // in main: queue_init(&rx_queue, sizeof(udp_msg_t), 4);
+queue_t tx_queue; // in main: queue_init(&tx_queue, sizeof(row_packet_t), 4);
+
+ip_addr_t seen_ip_addrs[MAX_WORKERS];
+bool active_workers[MAX_WORKERS];
+char tot_workers = 0;
+
+// ===================
+// RAY TRACING GLOBALS
+// ===================
+
+// NOTE, we're using 888 RGB, colors are 0-255 per channel
 
 Point3 camera = CAMERA_LOC;
 Sphere spheres[NUM_SPHERES] = {
@@ -142,9 +238,153 @@ Light lights[3] = {{LIGHT_AMBIENT, 0.2f, {0.0f, 0.0f, 0.0f}},
 // Rotation Matrix
 float rot_matrix[3][3]; // recompute once per frame, not per pixel
 
+// Rendering job assignment
+bool new_packet = false;
+
+uint8_t render_frame_id = 0;
+int render_start = 0;
+int render_stride = 1;
+
+// Multicore synchronization
+semaphore_t core1_start;
+semaphore_t core1_done;
+
+// -------------------------------------------------------------
+//                       ISRs and Callbacks
+// -------------------------------------------------------------
+// WiFi Callback if we receive a message
+// eventually need to modify between startup packets and general packets
+
+static void udpecho_raw_recv(void *arg, struct udp_pcb *upcb, struct pbuf *p,
+                             const ip_addr_t *addr, u16_t port) {
+  LWIP_UNUSED_ARG(arg);
+
+  // Check that there's something in the pbuf
+  if (p != NULL) {
+    // Copy the contents of the payload
+    uint16_t len = p->tot_len;
+
+    // truncate to max copy length
+    if (len > BEACON_MSG_LEN_MAX - 1)
+      len = BEACON_MSG_LEN_MAX - 1;
+
+    // copy only our accepted max length
+
+    udp_msg_t msg;
+
+    msg.len = len;
+
+    pbuf_copy_partial(p, msg.data, len, 0);
+    msg.data[len] = '\0'; // so printf("%s") stops here
+
+    msg.from = *addr;
+    msg.port = port;
+
+    // enqueue received message
+    queue_try_add(&rx_queue, &msg);
+
+    pbuf_free(p); // drop the memset of the payload entirely
+  } else
+    printf("NULL pt in callback");
+}
+
+// Define the recv callback
+void udpecho_raw_init(void) {
+  err_t err = ERR_MEM;
+
+  // lwIP calls only between begin/end, so WiFi background work can't run
+  // in the middle of them
+  cyw43_arch_lwip_begin();
+
+  // Initialize the RX protocol control block
+  udp_rx_pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
+
+  // Make certain that the pcb has initialized
+  if (udp_rx_pcb != NULL) {
+    // Bind this PCB to our assigned IP, and our chosen port. Received messages
+    // to this port will be directed to our bound protocol control block.
+    err = udp_bind(udp_rx_pcb, netif_ip_addr4(netif_default), UDP_PORT);
+    // If the bind worked, set up the receive callback function
+    if (err == ERR_OK)
+      udp_recv(udp_rx_pcb, udpecho_raw_recv, NULL);
+  }
+
+  cyw43_arch_lwip_end();
+
+  // Report problems after releasing the lock
+  if (udp_rx_pcb == NULL)
+    printf("udp_rx_pcb error\n");
+  else if (err != ERR_OK)
+    printf("bind error\n");
+}
+
 // -------------------------------------------------------------
 //                          Helper Fcns
 // -------------------------------------------------------------
+
+// ===================
+// WiFi Helpers
+// ===================
+
+void send_udp_message(const ip_addr_t *ip_addr, u16_t port, const void *data,
+                      u16_t len) {
+  // ---- lwIP work only between begin/end ----
+  err_t er = ERR_MEM;
+  cyw43_arch_lwip_begin();
+
+  // Allocate a PBUF
+  struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
+  if (p != NULL) {
+    // Pointer to the payload of the pbuf
+    char *req = (char *)p->payload;
+
+    // Fill the pbuf
+    memcpy(req, data, len);
+
+    // Send the UDP packet
+    er = udp_sendto(udp_rx_pcb, p, ip_addr, port);
+
+    // Free the PBUF
+    pbuf_free(p);
+  }
+
+  cyw43_arch_lwip_end();
+  // ---- lock released ----
+
+  // Report problems after releasing the lock
+  if (p == NULL)
+    printf("out of lwIP memory, skipping this send\n");
+  else if (er != ERR_OK)
+    printf("Failed to send UDP packet! error=%d\n", er);
+}
+
+void acknowledge_host() {
+  udp_msg_t msg;
+  while (!found_host) {
+    if (queue_try_remove(&rx_queue, &msg)) {
+
+      // Received READY broadcast from host
+      if (!found_host && strcmp(msg.data, "READY") == 0) {
+        found_host = true;
+        host_ip_addr = msg.from;
+        host_ip_port = msg.port;
+        send_udp_message(&host_ip_addr, host_ip_port, "ACK", 3);
+      }
+    } else {
+      sleep_ms(1); // nothing yet, so don't spin flat out
+    }
+  }
+
+  // Broadcast ACK burst once we've found host
+  for (int i = 0; i < BURST_SIZE; i++) {
+    send_udp_message(&host_ip_addr, host_ip_port, "ACK", 3);
+    sleep_ms(200); // send out burst with 200 ms in between
+  }
+}
+
+// ===================
+// RTX Helpers
+// ===================
 
 // v1 . v2
 float dot(Point3 *x1, Point3 *x2) {
@@ -421,49 +661,169 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
   }
 }
 
+// Wraps the ray tracing of a singular pixel
+uint32_t tracePixel(int x, int y) {
+  Point3 vport_coords = canvas_to_viewport(x, y);
+  RGB split_color =
+      trace_ray(&camera, &vport_coords, 1, INFINITY, REFLECTION_RECURSION);
+  uint32_t color =
+      RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
+             to_byte(split_color.color[2]));
+  return color;
+}
+
+// Wrap ray tracing of row for multicore processing
+void drawRowsMultiCore(int row, int core_id) {
+  // Record frame ID and row ID, then calculate and record pixel information
+  row_packet[core_id].frame_id = render_frame_id;
+  row_packet[core_id].row = row;
+
+  for(int x = 0; x < FRAME_W; x++) {
+    row_packet[core_id].pixels[x] = tracePixel(x, row);
+  }
+}
+
 // -------------------------------------------------------------
 //                          Protothreads
 // -------------------------------------------------------------
 
-// draw on core 0 (top half of screen)
-static PT_THREAD(protothread_draw(struct pt *pt)) {
-  // Mark beginning of thread
+// Recieve a rendering assignment from the host
+static PT_THREAD(protothread_receive(struct pt *pt)) {
+  // Begin thread
   PT_BEGIN(pt);
+
+  static udp_msg_t msg;
+  static frame_msg_t packet;
+
   while (1) {
-    set_camera_rotation(PI / 32, -PI / 32); // default angle
-    for (int y = 0; y < FRAME_H / 2; y++) {
-      for (int x = 0; x < FRAME_W; x++) {
-        Point3 vport_coords = canvas_to_viewport(x, y);
-        RGB split_color = trace_ray(&camera, &vport_coords, 1, INFINITY,
-                                    REFLECTION_RECURSION);
-        uint32_t color =
-            RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
-                   to_byte(split_color.color[2]));
-        drawPixel(x, y, color);
+    // Wait on incoming packet
+    PT_YIELD_UNTIL(pt, queue_try_remove(&rx_queue, &msg));
+
+    if (msg.len == sizeof(frame_msg_t)) {
+      // Copy the message data into the packet struct
+      memcpy(&packet, msg.data, sizeof(packet));
+
+      // Update global rendering variables
+      if (packet.type == 1 && !new_packet &&
+          packet.stride <= MAX_WORKERS &&
+          packet.stride > 0 &&
+          packet.start < packet.stride) {
+
+        // Update global row assignments
+        render_frame_id = packet.frame_id;
+        render_start = packet.start;
+        render_stride = packet.stride;
+
+        // Update global camera position
+        camera.x = packet.x;
+        camera.y = packet.y;
+        camera.z = packet.z;
+
+        // Update global camera orientation
+        set_camera_rotation(packet.yaw,
+                            packet.pitch);
+
+        // Update ambient light intensity
+        lights[0].intensity = packet.ambient_light;
+
+        // Set flag high so that rendering can begin
+        new_packet = true;
       }
     }
-  } // END WHILE(1)
+    PT_YIELD(pt);
+  }
+
+  // End thread
+  PT_END(pt);
+}
+
+// Send a packet to the host
+static PT_THREAD(protothread_send(struct pt *pt)) {
+  // Begin thread
+  PT_BEGIN(pt);
+
+  static row_packet_t packet;
+
+  while (1) {
+
+    // Wait for a completed row packet from either core
+    PT_YIELD_UNTIL(pt, queue_try_remove(&tx_queue, &packet));
+
+    // Transmit completed row packet to host
+    send_udp_message(&host_ip_addr,
+                     host_ip_port,
+                     &packet,
+                     sizeof(packet));
+
+    PT_YIELD(pt);
+  }
+
+  // End thread
+  PT_END(pt);
+}
+
+// Draw on core 0
+static PT_THREAD(protothread_draw(struct pt *pt)) {
+  PT_BEGIN(pt);
+
+  static int y = 0;
+
+  while (1) {
+
+    // Wait for a rendering assignment
+    PT_YIELD_UNTIL(pt, new_packet);
+
+    // Signal core 1 to begin rendering its assigned rows
+    PT_SEM_SDK_SIGNAL(pt, &core1_start);
+
+    for (y = render_start; y < FRAME_H; y += 2*render_stride) {
+
+      // Render all pixels in an assigned row
+      drawRowsMultiCore(y, 0);
+
+      // Enqueue completed row packet
+      PT_YIELD_UNTIL(pt, queue_try_add(&tx_queue, &row_packet[0]));
+
+      PT_YIELD(pt);
+    }
+
+    // Wait for core 1 to finish rendering its assigned rows
+    PT_SEM_SDK_WAIT(pt, &core1_done);
+
+    // Return to idle
+    new_packet = false;
+  }
+
   PT_END(pt);
 } // draw thread (Core 0)
 
-// draw on core 1 (bottom half of screen)
+
+// Draw on core 1
 static PT_THREAD(protothread_draw1(struct pt *pt)) {
-  // Mark beginning of thread
   PT_BEGIN(pt);
 
+  static int y = 0;
+
   while (1) {
-    for (int y = FRAME_H / 2; y < FRAME_H; y++) {
-      for (int x = 0; x < FRAME_W; x++) {
-        Point3 vport_coords = canvas_to_viewport(x, y);
-        RGB split_color = trace_ray(&camera, &vport_coords, 1, INFINITY,
-                                    REFLECTION_RECURSION);
-        uint32_t color =
-            RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
-                   to_byte(split_color.color[2]));
-        drawPixel(x, y, color);
-      }
+
+    // Wait for core 0 to signal the beginning of rendering
+    PT_SEM_SDK_WAIT(pt, &core1_start);
+
+    for (y = render_start + render_stride; y < FRAME_H; y += 2*render_stride) {
+
+      // Render all pixels in an assigned row
+      drawRowsMultiCore(y, 1);
+
+      // Enqueue completed row packet
+      PT_YIELD_UNTIL(pt, queue_try_add(&tx_queue, &row_packet[1]));
+
+      PT_YIELD(pt);
     }
-  } // END WHILE(1)
+
+    // Signal to core 0 that all assigned rows are complete
+    PT_SEM_SDK_SIGNAL(pt, &core1_done);
+  }
+
   PT_END(pt);
 } // draw thread (Core 1)
 
@@ -482,6 +842,7 @@ int main() {
   vreg_disable_voltage_limit();
   vreg_set_voltage(VREG_VOLTAGE_1_30);
 
+  // set at 300 MHz
   set_sys_clock_khz(300000, false);
 
   // stablize clock
@@ -493,6 +854,11 @@ int main() {
   // Initialize stdio
   stdio_init_all();
 
+  // Connect to WiFi
+  if (connectWifi(WIFI_SSID, WIFI_PASSWORD, auth)) {
+    printf("Failed connection.\n");
+  }
+
   // Initialize DVI
   DVIinit();
 
@@ -500,12 +866,40 @@ int main() {
   gpio_set_dir(DEBUG_GPIO, GPIO_IN);
   gpio_pull_up(DEBUG_GPIO);
 
+  // set default camera position across both cores
+  set_camera_rotation(PI / 32, -PI / 32); // default angle
+
+  // Initialize multicore synchronization
+  sem_init(&core1_start, 0, 1);
+  sem_init(&core1_done, 0, 1);
+
+  // Initialize semaphore and RX queue
+  queue_init(&rx_queue, sizeof(udp_msg_t),
+             4); // for processing startup messages from host
+  queue_init(&tx_queue, sizeof(row_packet_t),
+            4);  // for sending completed row packets to host
+
+
   // Initialize second core
   multicore_reset_core1();
   multicore_launch_core1(&core1_main);
 
+
+  // UDP receive ISR init (locks lwIP internally)
+  udpecho_raw_init();
+
+  // automatically discover workers
+  acknowledge_host();
+
+  // acknowledge host
+  printf("=========WORKER========\n");
+  printf("Found host at %s:%u\n", ipaddr_ntoa(&host_ip_addr), host_ip_port);
+  printf("=======================\n");
+
   // add threads
   pt_add_thread(protothread_draw);
+  pt_add_thread(protothread_send);
+  pt_add_thread(protothread_receive);
 
   // start scheduler
   pt_schedule_start;
