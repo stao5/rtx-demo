@@ -185,17 +185,18 @@ typedef struct {
 
 // Packet format
 typedef struct __attribute__((packed)) {
-  uint8_t type;
   uint8_t frame_id;
+  uint8_t type;
   uint8_t start;
   uint8_t stride;
   float x, y, z;
   float yaw, pitch;
+  float ambient_light;
 } frame_msg_t;
 
-typedef struct {
-  uint32_t frame_id;
-  uint32_t row;
+typedef struct __attribute__((packed)) {
+  uint8_t frame_id;
+  uint8_t row;
   uint32_t pixels[FRAME_W];
 } row_packet_t;
 
@@ -707,9 +708,16 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
     // Wait on incoming packet
     PT_YIELD_UNTIL(pt, queue_try_remove(&rx_queue, &msg));
 
+    printf("[RX] Received %u bytes\n", (unsigned)msg.len);
+
     if (msg.len == sizeof(frame_msg_t)) {
       // Copy the message data into the packet struct
       memcpy(&packet, msg.data, sizeof(packet));
+
+
+      printf("[RX] Type: %u, Frame: %u, Start: %u, Stride: %u, Busy: %u\n",
+            packet.type, packet.frame_id,
+            packet.start, packet.stride, new_packet);
 
       // Update global rendering variables
       if (packet.type == 1 && !new_packet &&
@@ -730,6 +738,8 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
         // Update global camera orientation
         set_camera_rotation(packet.yaw,
                             packet.pitch);
+                            
+        lights[0].intensity = packet.ambient_light;
 
         // Set flag high so that rendering can begin
         new_packet = true;
@@ -873,14 +883,12 @@ static PT_THREAD(protothread_draw(struct pt *pt)) {
       row_packet.row = y;
 
       // Signal core 1 to begin rendering
-      sem_release(&core1_start);
-
+      PT_SEM_SDK_SIGNAL(pt, &core1_start);
       // Render even pixels
       drawRowsMultiCore(y, 0);
 
       // Wait for core 1 to finish odd pixels
-      PT_YIELD_UNTIL(pt, sem_try_acquire(&core1_done));
-
+      PT_SEM_SDK_WAIT(pt, &core1_done);
       // Enqueue completed row packet
       PT_YIELD_UNTIL(pt, queue_try_add(&tx_queue, &row_packet));
 
@@ -911,14 +919,15 @@ static PT_THREAD(protothread_draw1(struct pt *pt)) {
 
   while (1) {
 
-    // Wait for core 0 to assign a row
-    PT_YIELD_UNTIL(pt, sem_try_acquire(&core1_start));
+    PT_SEM_SDK_WAIT(pt, &core1_start);
 
-    // Render odd pixels
+    printf("Core 1 started\n");
+
     drawRowsMultiCore(row_packet.row, 1);
 
-    // Signal completion
-    sem_release(&core1_done);
+    printf("Core 1 finished\n");
+
+    PT_SEM_SDK_SIGNAL(pt, &core1_done);
   }
 
   PT_END(pt);
