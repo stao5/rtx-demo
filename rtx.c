@@ -447,6 +447,20 @@ uint32_t tracePixel(int x, int y) {
   return color;
 }
 
+// wrap the ray tracing of a row
+void drawRow(uint32_t row) {
+  for (int x = 0; x < FRAME_W; x++) {
+    tracePixel(x, row);
+  }
+}
+
+// draws the rows of the scene given by a stride
+void drawAllRows(uint32_t start, uint32_t end, uint32_t stride) {
+  for (int y = start; y < end; y += stride) {
+    drawRow(y);
+  }
+}
+
 // -------------------------------------------------------------
 //                          Protothreads
 // -------------------------------------------------------------
@@ -458,7 +472,7 @@ static PT_THREAD(protothread_draw(struct pt *pt)) {
   // while (1) {
 
   // uint32_t core0_start_time_ms = time_us_32();
-  drawRows(0, FRAME_H, 2); // core 0: rows 0, 2, 4, ... 238
+  drawAllRows(0, FRAME_H, 2); // core 0: rows 0, 2, 4, ... 238
   // uint32_t core0_fin_time_ms = time_us_32();
 
   // printf("Start (0): %d\n", core0_start_time_ms);
@@ -476,7 +490,7 @@ static PT_THREAD(protothread_draw1(struct pt *pt)) {
   // while (1) {
 
   // uint32_t core1_start_time_ms = time_us_32();
-  drawRows(1, FRAME_H, 2); // core 1: rows 1, 3, 5, ... 239
+  drawAllRows(1, FRAME_H, 2); // core 1: rows 1, 3, 5, ... 239
   // uint32_t core1_fin_time_ms = time_us_32();
 
   // printf("Start (1): %d\n", core1_start_time_ms);
