@@ -193,6 +193,8 @@ typedef struct __attribute__((packed)) {
   float x, y, z;
   float yaw, pitch;
   float ambient_light;
+  float reflect;
+  int specular;
 } frame_msg_t;
 
 typedef struct __attribute__((packed)) {
@@ -222,7 +224,7 @@ Sphere spheres[NUM_SPHERES] = {
     // Center{x, y, z}, radius, rgb{r, g, b}, specular factor (how shiny),
     // reflectivity (how mirror like)
     // RED
-    {{0.0f, -1.0f, 3.0f}, 1.0f, {255, 74, 84}, 10, 0.2},
+    {{0.0f, -1.0f, 3.0f}, 1.0f, {255, 74, 84}, 1, 0.2},
     // GREEN
     {{2.0f, 0.0f, 4.0f}, 1.0f, {36, 255, 171}, -1, 0.3},
     // PURPLE
@@ -734,6 +736,12 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
 
         // Update ambient light intensity
         lights[0].intensity = packet.ambient_light;
+
+        // Update reflectivity of green sphere
+        spheres[1].reflectivity = packet.reflect;
+
+        // Update specular exponent of red sphere
+        spheres[0].specular = packet.specular;
 
         // Set flag high so that rendering can begin
         new_packet = true;
