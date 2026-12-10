@@ -11,12 +11,6 @@
 //
 // Based on the Raspberry Pi HSTX DVI example and Bruce Land's
 // DVIinit_640x480x8_v1.h. Wiring: Pico DVI Sock on GPIO 12-19.
-//
-// Changes ported from Bruce Land's newer 640x480x8 driver (for LWIP/WiFi):
-//   - both DMA channels set to high priority, so WiFi DMA can't delay HSTX
-//   - DMA interrupt raised to the highest priority, so WiFi interrupts can't
-//     delay reprogramming the next scanline
-//   - HSTX pins at 12 mA drive strength and fast slew rate
 
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
@@ -233,23 +227,18 @@ void DVIinit(void) {
 
   for (int i = 12; i <= 19; ++i) {
     gpio_set_function(i, 0); // HSTX
-    // stronger, sharper edges for a cleaner signal in noisy environments
-    gpio_set_drive_strength(i, GPIO_DRIVE_STRENGTH_12MA);
-    gpio_set_slew_rate(i, GPIO_SLEW_RATE_FAST);
   }
 
   dma_channel_config c;
   c = dma_channel_get_default_config(DMACH_PING);
   channel_config_set_chain_to(&c, DMACH_PONG);
   channel_config_set_dreq(&c, DREQ_HSTX);
-  channel_config_set_high_priority(&c, true); // ahead of WiFi DMA
   dma_channel_configure(DMACH_PING, &c, &hstx_fifo_hw->fifo,
                         vblank_line_vsync_off, count_of(vblank_line_vsync_off),
                         false);
   c = dma_channel_get_default_config(DMACH_PONG);
   channel_config_set_chain_to(&c, DMACH_PING);
   channel_config_set_dreq(&c, DREQ_HSTX);
-  channel_config_set_high_priority(&c, true); // ahead of WiFi DMA
   dma_channel_configure(DMACH_PONG, &c, &hstx_fifo_hw->fifo,
                         vblank_line_vsync_off, count_of(vblank_line_vsync_off),
                         false);
@@ -257,8 +246,6 @@ void DVIinit(void) {
   dma_channel_acknowledge_irq0(DMACH_PING);
   dma_channel_acknowledge_irq0(DMACH_PONG);
   irq_set_exclusive_handler(DMA_IRQ_0, dma_irq_handler);
-  // preempt other interrupts (e.g. WiFi) so scanlines are never late
-  irq_set_priority(DMA_IRQ_0, PICO_HIGHEST_IRQ_PRIORITY);
   dma_channel_set_irq0_enabled(DMACH_PING, true);
   dma_channel_set_irq0_enabled(DMACH_PONG, true);
   irq_set_enabled(DMA_IRQ_0, true);
