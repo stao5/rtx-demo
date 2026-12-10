@@ -81,7 +81,7 @@ typedef struct Soln_t {
 } Soln;
 
 typedef struct SphereTimePair_t {
-  Sphere *sphere_ptr;
+  int8_t idx;
   float t;
 } SphereTimePair;
 
@@ -178,9 +178,9 @@ typedef struct {
 
 // System state struct
 typedef struct {
-    Point3 camera_loc;
-    float yaw;
-    float pitch;
+  Point3 camera_loc;
+  float yaw;
+  float pitch;
 } syst_state_t;
 
 // Packet format
@@ -465,15 +465,13 @@ Point3 reflect_ray(Point3 *ray, Point3 *norm) {
 
 // a sphere is relative easy, can be reduced to quadratic equation
 // eventually we may have more shapes
-Soln intersect_ray_sphere(Point3 *cam_ptr, Point3 *scrn_ptr,
-                          Sphere *sphere_ptr) {
+Soln intersect_ray_sphere(Point3 *ov_ptr, Point3 *cam_ptr, Sphere *sphere_ptr) {
 
   float r = sphere_ptr->radius;
   Point3 co = sub_vec(cam_ptr, &sphere_ptr->center);
-  Point3 ov = sub_vec(scrn_ptr, cam_ptr);
 
-  float a = dot(&ov, &ov);
-  float b = 2 * dot(&co, &ov);
+  float a = dot(ov_ptr, ov_ptr);
+  float b = 2 * dot(&co, ov_ptr);
   float c = dot(&co, &co) - r * r;
 
   float discrim = b * b - 4 * a * c;
@@ -496,25 +494,25 @@ float spec_approx(float x, int n) {
   return x / denom;
 }
 
-SphereTimePair closest_intersection(Point3 *cam_ptr, Point3 *scrn_ptr,
+SphereTimePair closest_intersection(Point3 *cam_to_scrn_ptr, Point3 *cam_ptr,
                                     float t_min, float t_max) {
 
   float closest_t = INFINITY;
-  Sphere *closest_sphere = NULL;
+  int8_t closest_sphere = -1;
 
   for (int i = 0; i < NUM_SPHERES; i++) {
 
     // calculate solutions to ray, sphere intersection
-    Soln sols = intersect_ray_sphere(cam_ptr, scrn_ptr, &spheres[i]);
+    Soln sols = intersect_ray_sphere(cam_to_scrn_ptr, cam_ptr, &spheres[i]);
     //  only pick closest intersection to draw, think objects stacked in front
     //  of each other
     if (sols.t1 >= t_min && sols.t1 <= t_max && sols.t1 < closest_t) {
       closest_t = sols.t1;
-      closest_sphere = &spheres[i];
+      closest_sphere = i;
     }
     if (sols.t2 >= t_min && sols.t2 <= t_max && sols.t2 < closest_t) {
       closest_t = sols.t2;
-      closest_sphere = &spheres[i];
+      closest_sphere = i;
     }
   }
 
@@ -523,9 +521,31 @@ SphereTimePair closest_intersection(Point3 *cam_ptr, Point3 *scrn_ptr,
   return ret;
 }
 
+// return true if there is any intersection with a sphere
+bool any_intersection_shadow(Point3 *dir, Point3 *start, float t_min,
+                             float t_max, int8_t shapes_idx) {
+
+  for (int i = 0; i < NUM_SPHERES; i++) {
+
+    // skip if shadowing itself
+    if (i == shapes_idx)
+      continue;
+
+    // calculate solutions to ray, sphere intersection
+    Soln sols = intersect_ray_sphere(dir, start, &spheres[i]);
+    //  only pick closest intersection to draw, think objects stacked in front
+    //  of each other
+    if (sols.t1 >= t_min && sols.t1 <= t_max) {
+      return true;
+    } else if (sols.t2 >= t_min && sols.t2 <= t_max) {
+      return true;
+    }
+  }
+  return false;
+}
 // returns the intensity of the light
-float compute_lighting(Point3 *pt, Point3 *normal, Point3 *to_cam,
-                       int specular) {
+float compute_lighting(Point3 *pt, Point3 *normal, Point3 *to_cam, int specular,
+                       int8_t shapes_idx) {
   float intensity = 0.0f;
   Point3 light_vec;
 
@@ -549,46 +569,40 @@ float compute_lighting(Point3 *pt, Point3 *normal, Point3 *to_cam,
       t_max = INFINITY;
     }
 
-    // Shadow Check
-    // closest_intersection takes a second point on the ray, not a direction
-    Point3 shadow_pt = add_vec(pt, &light_vec);
-    SphereTimePair shadow_pair =
-        closest_intersection(pt, &shadow_pt, 0.001, t_max);
-
-    Sphere *sphere_ptr = shadow_pair.sphere_ptr;
-    // if there is a shadow, don't light
-    if (sphere_ptr != NULL)
-      continue;
-
     // diffuse lighting
     float n_dot_l = dot(normal, &light_vec);
     float len_l = sqrtf(dot(&light_vec, &light_vec));
 
     if (n_dot_l > 0) {
+      // Shadow Check (only if normal object is in direction of light)
+      // any_inersection takes a second point on the ray, not a direction
+      if (any_intersection_shadow(&light_vec, pt, 0.001, t_max, shapes_idx))
+        continue;
+      // otherwise add effect of lighting
       intensity += lights[i].intensity * n_dot_l / len_l;
-    }
 
-    // specular lighting
-    if (specular != -1) {
+      // specular lighting
+      if (specular != -1) {
 
-      Point3 reflect_vec = reflect_ray(&light_vec, normal);
+        Point3 reflect_vec = reflect_ray(&light_vec, normal);
 
-      float r_dot_v = dot(&reflect_vec, to_cam);
+        float r_dot_v = dot(&reflect_vec, to_cam);
 
-      if (r_dot_v > 0) {
-        float len_r = sqrtf(dot(&reflect_vec, &reflect_vec));
-        float len_v = sqrtf(dot(to_cam, to_cam));
+        if (r_dot_v > 0) {
+          float len_r = sqrtf(dot(&reflect_vec, &reflect_vec));
+          float len_v = sqrtf(dot(to_cam, to_cam));
 
-        float cos_alpha = r_dot_v / (len_r * len_v);
+          float cos_alpha = r_dot_v / (len_r * len_v);
 
-        intensity += lights[i].intensity * spec_approx(cos_alpha, specular);
+          intensity += lights[i].intensity * spec_approx(cos_alpha, specular);
+        }
       }
     }
   }
   return intensity;
 }
 
-RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
+RGB trace_ray(Point3 *ov_ptr, Point3 *cam_ptr, float t_min, float t_max,
               int recursion_depth) {
 
   // ======================================
@@ -596,19 +610,19 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
   // ======================================
 
   // find nearest intersection with the camera
-  SphereTimePair closest =
-      closest_intersection(cam_ptr, scrn_ptr, t_min, t_max);
+  SphereTimePair closest = closest_intersection(ov_ptr, cam_ptr, t_min, t_max);
 
-  Sphere *closest_sphere = closest.sphere_ptr;
+  int8_t closest_sphere_idx = closest.idx;
   float closest_t = closest.t;
 
-  if (closest_sphere == NULL) {
+  if (closest_sphere_idx == -1) {
     return DARK;
   } else {
-    Point3 ov = sub_vec(scrn_ptr, cam_ptr);
-    Point3 vo = scalar_mul(&ov, -1);
 
-    Point3 ov_scaled = scalar_mul(&ov, closest_t);
+    Sphere *closest_sphere = &spheres[closest_sphere_idx];
+    Point3 vo = scalar_mul(ov_ptr, -1);
+
+    Point3 ov_scaled = scalar_mul(ov_ptr, closest_t);
     Point3 sphere_pt = add_vec(cam_ptr, &ov_scaled);
 
     Point3 norm_unscaled = sub_vec(&sphere_pt, &closest_sphere->center);
@@ -619,8 +633,8 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
     Point3 bias = scalar_mul(&norm, SURFACE_BIAS);
     Point3 start_pt = add_vec(&sphere_pt, &bias);
 
-    float intensity =
-        compute_lighting(&start_pt, &norm, &vo, closest_sphere->specular);
+    float intensity = compute_lighting(
+        &start_pt, &norm, &vo, closest_sphere->specular, closest_sphere_idx);
 
     float local_red_comp = closest_sphere->color[RED_POS] / 255.0f * intensity;
 
@@ -641,11 +655,7 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
 
     // Compute reflected color
     Point3 reflected_ray = reflect_ray(&vo, &norm);
-    Point3 reflected_pt = add_vec(
-        &reflected_ray,
-        &start_pt); // trace ray will subtract start_pt upon functional call
-
-    RGB reflected_color = trace_ray(&start_pt, &reflected_pt, 0.0001, INFINITY,
+    RGB reflected_color = trace_ray(&reflected_ray, &start_pt, 0.0001, INFINITY,
                                     recursion_depth - 1);
 
     float comb_red_comp =
@@ -664,8 +674,9 @@ RGB trace_ray(Point3 *cam_ptr, Point3 *scrn_ptr, float t_min, float t_max,
 // Wraps the ray tracing of a singular pixel
 uint32_t tracePixel(int x, int y) {
   Point3 vport_coords = canvas_to_viewport(x, y);
+  Point3 cam_to_scrn_vec = sub_vec(&vport_coords, &camera);
   RGB split_color =
-      trace_ray(&camera, &vport_coords, 1, INFINITY, REFLECTION_RECURSION);
+      trace_ray(&cam_to_scrn_vec, &camera, 1, INFINITY, REFLECTION_RECURSION);
   uint32_t color =
       RGB888(to_byte(split_color.color[0]), to_byte(split_color.color[1]),
              to_byte(split_color.color[2]));
@@ -686,9 +697,10 @@ void drawAllRows(uint32_t start, uint32_t end, uint32_t stride) {
   }
 }
 
-// wrap ray tracing of row for multicore, where each core calculates half the row
+// wrap ray tracing of row for multicore, where each core calculates half the
+// row
 void drawRowsMultiCore(int row, int core_id) {
-  for(int x = core_id; x < FRAME_W; x += 2) {
+  for (int x = core_id; x < FRAME_W; x += 2) {
     row_packet.pixels[x] = tracePixel(x, row);
   }
 }
@@ -714,16 +726,13 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
       // Copy the message data into the packet struct
       memcpy(&packet, msg.data, sizeof(packet));
 
-
       printf("[RX] Type: %u, Frame: %u, Start: %u, Stride: %u, Busy: %u\n",
-            packet.type, packet.frame_id,
-            packet.start, packet.stride, new_packet);
+             packet.type, packet.frame_id, packet.start, packet.stride,
+             new_packet);
 
       // Update global rendering variables
-      if (packet.type == 1 && !new_packet &&
-          packet.stride <= MAX_WORKERS &&
-          packet.stride > 0 &&
-          packet.start < packet.stride) {
+      if (packet.type == 1 && !new_packet && packet.stride <= MAX_WORKERS &&
+          packet.stride > 0 && packet.start < packet.stride) {
 
         // Update global row assignments
         render_frame_id = packet.frame_id;
@@ -736,8 +745,7 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
         camera.z = packet.z;
 
         // Update global camera orientation
-        set_camera_rotation(packet.yaw,
-                            packet.pitch);
+        set_camera_rotation(packet.yaw, packet.pitch);
 
         lights[0].intensity = packet.ambient_light;
 
@@ -752,7 +760,6 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
   PT_END(pt);
 }
 
-
 static PT_THREAD(protothread_send(struct pt *pt)) {
   PT_BEGIN(pt);
 
@@ -764,10 +771,7 @@ static PT_THREAD(protothread_send(struct pt *pt)) {
     PT_YIELD_UNTIL(pt, queue_try_remove(&tx_queue, &packet));
 
     // Send completed row to host
-    send_udp_message(&host_ip_addr,
-                     host_ip_port,
-                     &packet,
-                     sizeof(packet));
+    send_udp_message(&host_ip_addr, host_ip_port, &packet, sizeof(packet));
 
     PT_YIELD(pt);
   }
@@ -921,11 +925,11 @@ static PT_THREAD(protothread_draw1(struct pt *pt)) {
 
     PT_SEM_SDK_WAIT(pt, &core1_start);
 
-   // printf("Core 1 started\n");
+    // printf("Core 1 started\n");
 
     drawRowsMultiCore(row_packet.row, 1);
 
-   // printf("Core 1 finished\n");
+    // printf("Core 1 finished\n");
 
     PT_SEM_SDK_SIGNAL(pt, &core1_done);
   }
