@@ -533,9 +533,6 @@ int main() {
   gpio_set_dir(DEBUG_GPIO, GPIO_IN);
   gpio_pull_up(DEBUG_GPIO);
 
-  // set default camera position across both cores
-  set_camera_rotation(PI / 32, -PI / 32); // default angle
-
   // Initialize second core
   multicore_reset_core1();
   multicore_launch_core1(&core1_main);
