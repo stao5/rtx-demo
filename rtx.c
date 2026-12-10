@@ -1,5 +1,6 @@
 /**
- * Sean Tao (sjt222@cornell.edu)
+ * Sean Tao (sjt222@cornell.edu), Michael Grillo (mjg397@cornell.edu), Sam
+ * Hunter (sah392@cornell.edu)
  *
  * This demonstrates ray tracing, by demonstrating rendering of 3 spheres
  * with camera centered at origin
@@ -200,7 +201,7 @@ typedef struct __attribute__((packed)) {
   uint32_t pixels[FRAME_W];
 } row_packet_t;
 
-row_packet_t row_packet;
+row_packet_t row_packet[2];
 
 queue_t rx_queue; // in main: queue_init(&rx_queue, sizeof(udp_msg_t), 4);
 queue_t tx_queue; // in main: queue_init(&tx_queue, sizeof(row_packet_t), 4);
@@ -683,25 +684,14 @@ uint32_t tracePixel(int x, int y) {
   return color;
 }
 
-// wrap the ray tracing of a row
-void drawRow(uint32_t row) {
-  for (int x = 0; x < FRAME_W; x++) {
-    tracePixel(x, row);
-  }
-}
-
-// draws the rows of the scene given by a stride
-void drawAllRows(uint32_t start, uint32_t end, uint32_t stride) {
-  for (int y = start; y < end; y += stride) {
-    drawRow(y);
-  }
-}
-
-// wrap ray tracing of row for multicore, where each core calculates half the
-// row
+// Wrap ray tracing of row for multicore processing
 void drawRowsMultiCore(int row, int core_id) {
-  for (int x = core_id; x < FRAME_W; x += 2) {
-    row_packet.pixels[x] = tracePixel(x, row);
+  // Record frame ID and row ID, then calculate and record pixel information
+  row_packet[core_id].frame_id = render_frame_id;
+  row_packet[core_id].row = row;
+
+  for (int x = 0; x < FRAME_W; x++) {
+    row_packet[core_id].pixels[x] = tracePixel(x, row);
   }
 }
 
@@ -709,6 +699,7 @@ void drawRowsMultiCore(int row, int core_id) {
 //                          Protothreads
 // -------------------------------------------------------------
 
+// Recieve a rendering assignment from the host
 static PT_THREAD(protothread_receive(struct pt *pt)) {
   // Begin thread
   PT_BEGIN(pt);
@@ -720,15 +711,9 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
     // Wait on incoming packet
     PT_YIELD_UNTIL(pt, queue_try_remove(&rx_queue, &msg));
 
-    printf("[RX] Received %u bytes\n", (unsigned)msg.len);
-
     if (msg.len == sizeof(frame_msg_t)) {
       // Copy the message data into the packet struct
       memcpy(&packet, msg.data, sizeof(packet));
-
-      printf("[RX] Type: %u, Frame: %u, Start: %u, Stride: %u, Busy: %u\n",
-             packet.type, packet.frame_id, packet.start, packet.stride,
-             new_packet);
 
       // Update global rendering variables
       if (packet.type == 1 && !new_packet && packet.stride <= MAX_WORKERS &&
@@ -747,6 +732,7 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
         // Update global camera orientation
         set_camera_rotation(packet.yaw, packet.pitch);
 
+        // Update ambient light intensity
         lights[0].intensity = packet.ambient_light;
 
         // Set flag high so that rendering can begin
@@ -760,114 +746,27 @@ static PT_THREAD(protothread_receive(struct pt *pt)) {
   PT_END(pt);
 }
 
+// Send a packet to the host
 static PT_THREAD(protothread_send(struct pt *pt)) {
+  // Begin thread
   PT_BEGIN(pt);
 
   static row_packet_t packet;
 
   while (1) {
 
-    // Wait for a completed row packet
+    // Wait for a completed row packet from either core
     PT_YIELD_UNTIL(pt, queue_try_remove(&tx_queue, &packet));
 
-    // Send completed row to host
+    // Transmit completed row packet to host
     send_udp_message(&host_ip_addr, host_ip_port, &packet, sizeof(packet));
 
     PT_YIELD(pt);
   }
 
+  // End thread
   PT_END(pt);
 }
-// static PT_THREAD(protothread_send(struct pt *pt)) {
-//   // Begin thread
-//   PT_BEGIN(pt);
-
-//   // Make a static local UDP protocol control block
-//   static struct udp_pcb *pcb;
-//   // Initialize that protocol control block
-//   cyw43_arch_lwip_begin();
-//   pcb = udp_new();
-//   cyw43_arch_lwip_end();
-
-//   // Create a static local IP_ADDR_T object
-//   static ip_addr_t addr;
-//   // Set the value of this IP address object to our destination IP address
-//   ipaddr_aton(BEACON_TARGET, &addr);
-
-//   while (1) {
-//     // Prompt the user
-//     sprintf(pt_serial_out_buffer, "> ");
-//     serial_write;
-
-//     // Perform a send_unon-blocking serial read for a string
-//     serial_read;
-
-//     send_udp_message()
-//     // // ---- lwIP work only between begin/end ----
-//     // err_t er = ERR_MEM;
-//     // cyw43_arch_lwip_begin();
-
-//     // // Allocate a PBUF
-//     // struct pbuf *p =
-//     //     pbuf_alloc(PBUF_TRANSPORT, BEACON_MSG_LEN_MAX + 1, PBUF_RAM);
-//     // if (p != NULL) {
-//     //   // Pointer to the payload of the pbuf
-//     //   char *req = (char *)p->payload;
-
-//     //   // Clear the pbuf payload
-//     //   memset(req, 0, BEACON_MSG_LEN_MAX + 1);
-
-//     //   // Fill the pbuf payload
-//     //   snprintf(req, BEACON_MSG_LEN_MAX, "%s: %s \n",
-//     //            ip4addr_ntoa(netif_ip_addr4(netif_default)),
-//     //            pt_serial_in_buffer);
-
-//     //   // Send the UDP packet
-//     //   er = udp_sendto(pcb, p, &addr, UDP_PORT);
-
-//     //   // Free the PBUF
-//     //   pbuf_free(p);
-//     // }
-
-//     // cyw43_arch_lwip_end();
-//     // // ---- lock released ----
-
-//     // Report problems after releasing the lock
-//     if (p == NULL)
-//       printf("out of lwIP memory, skipping this send\n");
-//     else if (er != ERR_OK)
-//       printf("Failed to send UDP packet! error=%d\n", er);
-//   }
-//   // End thread
-//   PT_END(pt);
-// }
-
-// // draw on core 0
-// static PT_THREAD(protothread_draw(struct pt *pt)) {
-//   // Mark beginning of thread
-//   PT_BEGIN(pt);
-
-//   static int y = 0;
-
-//   while (1) {
-//     // Wait for a new packet to arrive before drawing
-//     PT_YIELD_UNTIL(pt, new_packet);
-
-//     // perform interleaved row ray tracing (approx every 2.6 ms)
-//     y = 0;
-//     for (y = render_start; y < FRAME_H; y += render_stride) {
-//       drawRowsMultiCore(y, 0)
-
-//       PT_YIELD(pt);
-//     }
-
-//     // after finishing, return to idle
-//     new_packet = false;
-
-//   } // END WHILE(1)
-//   PT_END(pt);
-
-// } // draw thread (Core 0)
 
 // Draw on core 0
 static PT_THREAD(protothread_draw(struct pt *pt)) {
@@ -880,62 +779,59 @@ static PT_THREAD(protothread_draw(struct pt *pt)) {
     // Wait for a rendering assignment
     PT_YIELD_UNTIL(pt, new_packet);
 
-    for (y = render_start; y < FRAME_H; y += render_stride) {
+    // Signal core 1 to begin rendering its assigned rows
+    PT_SEM_SDK_SIGNAL(pt, &core1_start);
 
-      // Set row number in shared packet
-      row_packet.frame_id = render_frame_id;
-      row_packet.row = y;
+    for (y = render_start; y < FRAME_H; y += 2 * render_stride) {
 
-      // Signal core 1 to begin rendering
-      PT_SEM_SDK_SIGNAL(pt, &core1_start);
-      // Render even pixels
+      // Render all pixels in an assigned row
       drawRowsMultiCore(y, 0);
 
-      // Wait for core 1 to finish odd pixels
-      PT_SEM_SDK_WAIT(pt, &core1_done);
       // Enqueue completed row packet
-      PT_YIELD_UNTIL(pt, queue_try_add(&tx_queue, &row_packet));
+      PT_YIELD_UNTIL(pt, queue_try_add(&tx_queue, &row_packet[0]));
 
       PT_YIELD(pt);
     }
+
+    // Wait for core 1 to finish rendering its assigned rows
+    PT_SEM_SDK_WAIT(pt, &core1_done);
 
     // Return to idle
     new_packet = false;
   }
 
   PT_END(pt);
-}
-
-// // draw on core 1
-// static PT_THREAD(protothread_draw1(struct pt *pt)) {
-//   // Mark beginning of thread
-//   PT_BEGIN(pt);
-
-//   // while (1) {
-//   drawAllRows(1, FRAME_H, 2); // core 1: rows 1, 3, 5, ... 239
-//   //} // END WHILE(1)
-//   PT_END(pt);
-// } // draw thread (Core 1)
+} // draw thread (Core 0)
 
 // Draw on core 1
 static PT_THREAD(protothread_draw1(struct pt *pt)) {
   PT_BEGIN(pt);
 
+  static int y = 0;
+
   while (1) {
 
+    // Wait for core 0 to signal the beginning of rendering
     PT_SEM_SDK_WAIT(pt, &core1_start);
 
-    // printf("Core 1 started\n");
+    for (y = render_start + render_stride; y < FRAME_H;
+         y += 2 * render_stride) {
 
-    drawRowsMultiCore(row_packet.row, 1);
+      // Render all pixels in an assigned row
+      drawRowsMultiCore(y, 1);
 
-    // printf("Core 1 finished\n");
+      // Enqueue completed row packet
+      PT_YIELD_UNTIL(pt, queue_try_add(&tx_queue, &row_packet[1]));
 
+      PT_YIELD(pt);
+    }
+
+    // Signal to core 0 that all assigned rows are complete
     PT_SEM_SDK_SIGNAL(pt, &core1_done);
   }
 
   PT_END(pt);
-}
+} // draw thread (Core 1)
 
 // Core 1 Main
 void core1_main() {
@@ -983,14 +879,15 @@ int main() {
   sem_init(&core1_start, 0, 1);
   sem_init(&core1_done, 0, 1);
 
+  // Initialize semaphore and RX queue
+  queue_init(&rx_queue, sizeof(udp_msg_t),
+             4); // for processing startup messages from host
+  queue_init(&tx_queue, sizeof(row_packet_t),
+             4); // for sending completed row packets to host
+
   // Initialize second core
   multicore_reset_core1();
   multicore_launch_core1(&core1_main);
-
-  // Initialize semaphore and RX queue
-  queue_init(&rx_queue, sizeof(udp_msg_t),
-             4); // for processing startup messages
-  queue_init(&tx_queue, sizeof(row_packet_t), 4);
 
   // UDP receive ISR init (locks lwIP internally)
   udpecho_raw_init();
